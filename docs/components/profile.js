@@ -37,7 +37,8 @@ export function buildProfile(results, benchmarks, frameworkNames = results.map((
     }
   });
   for (const points of Object.values(series)) points.sort((a, b) => a[1] - b[1]);
-  return {problems, series, xMax};
+  const solvable = values.map((byFramework) => byFramework.size > 0);
+  return {problems, series, xMax, solvable};
 }
 
 function median(values) {

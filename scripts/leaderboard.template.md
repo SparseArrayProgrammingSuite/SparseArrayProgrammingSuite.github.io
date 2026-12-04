@@ -3,10 +3,41 @@ title: "Leaderboard"
 permalink: /leaderboard/
 layout: single
 author_profile: false
+classes: wide
 ---
 
 <style>
-  #observablehq-main { min-height: 0; }
+  #main,
+  .masthead__inner-wrap {
+    max-width: 1480px;
+    margin-inline: auto;
+    box-sizing: border-box;
+  }
+  .masthead__inner-wrap {
+    padding-inline: 2rem;
+  }
+  @media (max-width: 42rem) {
+    .masthead__inner-wrap {
+      padding-inline: 1.1rem;
+    }
+  }
+  .wide .page {
+    float: none;
+    width: 100%;
+    margin-inline: 0;
+    padding-inline: 0;
+  }
+  .wide .page .page__inner-wrap {
+    float: none;
+  }
+  #observablehq-center {
+    margin: 0;
+    padding: 0 !important;
+  }
+  #observablehq-main {
+    min-height: 0;
+    margin: 0;
+  }
   .saps-observable {
     font: inherit;
     color: inherit;

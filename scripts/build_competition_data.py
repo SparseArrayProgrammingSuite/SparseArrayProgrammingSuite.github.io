@@ -11,6 +11,7 @@ import argparse
 import csv
 import json
 import math
+import os
 import posixpath
 import re
 from pathlib import Path
@@ -20,6 +21,32 @@ REPOSITORY = "SparseArrayProgrammingSuite/SparseArrayProgrammingSuite"
 RUN_RESULTS = re.compile(r"competition/run_(\d+)/results\.json")
 RESULT_COLUMNS = ["framework", "benchmark", "generator", "dataset", "metric", "value"]
 DATASET_COLUMNS = ["benchmark", "generator", "dataset"]
+OUTCOME_COLUMNS = ["problem", "framework", "outcome"]
+
+STDERR_RULES: list[tuple[str, re.Pattern[str]]] = [
+    ("timeout", re.compile(r"asv:\s*benchmark timed out|TimeoutError|\btimed?\s*out\b", re.I)),
+    (
+        "oom",
+        re.compile(
+            r"MemoryError|_ArrayMemoryError|Cannot allocate memory|bad_alloc|out of memory|\boom\b",
+            re.I,
+        ),
+    ),
+    ("not_implemented", re.compile(r"\bNotImplementedError\b")),
+    ("type_error", re.compile(r"\bTypeError\b")),
+    ("attribute_error", re.compile(r"\bAttributeError\b")),
+    ("value_error", re.compile(r"\bValueError\b")),
+    ("runtime_error", re.compile(r"\bRuntimeError\b")),
+    ("assertion", re.compile(r"\bAssertionError\b")),
+    ("import_error", re.compile(r"\b(?:ImportError|ModuleNotFoundError)\b")),
+]
+
+# When stderr has no exception line, fall back to process exit / signal.
+ERRCODE_FALLBACK = {
+    "-256": "timeout",  # ASV timeout kill
+    "-9": "killed_sigkill",  # SIGKILL
+    "-15": "killed_sigterm",
+}
 
 
 def latest_results_path(tree: dict) -> str:
@@ -36,8 +63,12 @@ def latest_results_path(tree: dict) -> str:
 
 
 def read_url(url: str) -> dict:
-    request = Request(url, headers={"User-Agent": "SAPS-leaderboard-build"})
-    with urlopen(request, timeout=120) as response:
+    headers = {"User-Agent": "SAPS-leaderboard-build"}
+    token = os.environ.get("GITHUB_TOKEN")
+    if token and url.startswith("https://api.github.com/"):
+        headers["Authorization"] = f"Bearer {token}"
+    request = Request(url, headers=headers)
+    with urlopen(request, timeout=300) as response:
         return json.load(response)
 
 
@@ -48,10 +79,12 @@ def record_tags(record: dict) -> set[str]:
 def dataset_tags(metadata: dict) -> dict[tuple[str, str, str], set[str]]:
     tags = {}
     for benchmark in metadata["benchmarks"]:
+        b_tags = record_tags(benchmark)
         for generator in benchmark.get("generators", []):
+            g_tags = b_tags | record_tags(generator)
             for dataset in generator.get("datasets", []):
                 key = (benchmark["name"], generator["name"], dataset["name"])
-                tags[key] = record_tags(benchmark) | record_tags(generator) | record_tags(dataset)
+                tags[key] = g_tags | record_tags(dataset)
     return tags
 
 
@@ -68,12 +101,14 @@ def build_tables(results: dict, metadata: dict) -> tuple[list[dict], list[dict],
         raise ValueError("Framework names must be unique within a competition run")
     result_rows = []
     descriptions = {}
+    missing: set[tuple[str, str, str]] = set()
     for benchmark in results["benchmarks"]:
         for generator in benchmark.get("generators", []):
             for dataset in generator.get("datasets", []):
                 key = (benchmark["name"], generator["name"], dataset["name"])
                 if key not in tags:
-                    raise ValueError(f"Missing tag metadata for {key!r}")
+                    missing.add(key)
+                    continue
                 descriptions.setdefault(key, set()).update(
                     tags[key] | record_tags(benchmark) | record_tags(generator) | record_tags(dataset)
                 )
@@ -87,6 +122,9 @@ def build_tables(results: dict, metadata: dict) -> tuple[list[dict], list[dict],
                         "metric": measurement["metric"],
                         "value": value,
                     })
+    if missing:
+        listed = "\n".join(f"  - {key!r}" for key in sorted(missing))
+        raise ValueError(f"Missing tag metadata for {len(missing)} dataset(s):\n{listed}")
     if not descriptions:
         raise ValueError("The competition run contains no datasets")
     tag_names = sorted({tag for problem_tags in descriptions.values() for tag in problem_tags})
@@ -98,6 +136,87 @@ def build_tables(results: dict, metadata: dict) -> tuple[list[dict], list[dict],
     ]
     result_rows.sort(key=lambda row: tuple(row[column] for column in [*DATASET_COLUMNS, "framework", "metric"]))
     return result_rows, benchmark_rows, tag_names
+
+
+def failure_time(results: dict) -> float | None:
+    """The run's SAPS_MEASUREMENT_TIMEOUT, if every source agrees on one."""
+    timeouts = {
+        (source.get("env_vars") or {}).get("SAPS_MEASUREMENT_TIMEOUT")
+        for source in (results.get("sources") or {}).values()
+    }
+    timeout = timeouts.pop() if len(timeouts) == 1 else None
+    if not timeout:
+        return None
+    value = float(timeout)
+    return value if math.isfinite(value) and value > 0 else None
+
+
+def failure_output(run: dict | None, parameter: str) -> tuple[str, int | None]:
+    if not run:
+        return "", None
+    stderr = run.get("stderr") or ""
+    if len(run.get("parameters") or []) <= 1:
+        return stderr, run.get("errcode")
+    sections: dict[str, list[str]] = {}
+    lines: list[str] = []
+    for line in stderr.splitlines():
+        if line.startswith("For parameters: "):
+            lines = sections.setdefault(line.removeprefix("For parameters: "), [])
+        else:
+            lines.append(line)
+    return "\n".join(sections.get(parameter, [])), None
+
+
+def classify_failure(stderr: str | None, errcode) -> str:
+    text = stderr or ""
+    for name, pattern in STDERR_RULES:
+        if pattern.search(text):
+            return name
+    if not text.strip():
+        return ERRCODE_FALLBACK.get(str(errcode), "empty_stderr")
+    if re.search(r"^INFO |^For parameters:", text, re.M) and not re.search(r"Error|Exception", text):
+        return ERRCODE_FALLBACK.get(str(errcode), "log_only_then_fail")
+    return ERRCODE_FALLBACK.get(str(errcode), "other")
+
+
+def build_outcomes(results: dict, benchmark_rows: list[dict]) -> list[dict]:
+    """Classify every measurement in results.json using the same rules as the paper."""
+    diagnostics = results.get("diagnostics") or {}
+    names = {key: framework["name"] for key, framework in results["frameworks"].items()}
+    indices = {
+        tuple(row[column] for column in DATASET_COLUMNS): index
+        for index, row in enumerate(benchmark_rows)
+    }
+    outcome_rows = []
+    for benchmark in results["benchmarks"]:
+        for generator in benchmark.get("generators", []):
+            for dataset in generator.get("datasets", []):
+                key = (benchmark["name"], generator["name"], dataset["name"])
+                problem = indices.get(key)
+                if problem is None:
+                    raise ValueError(f"Missing benchmark row for {key!r}")
+                parameter = f"{generator['name']}.{dataset['name']}"
+                for measurement in dataset.get("results", []):
+                    status = measurement["status"]
+                    if status.endswith("_timeout"):
+                        outcome = "timeout"
+                    elif status != "failed":
+                        outcome = status
+                    elif measurement.get("reason") == "nonfinite":
+                        outcome = "nonfinite"
+                    else:
+                        stderr, errcode = failure_output(
+                            diagnostics.get(measurement.get("diagnostics")),
+                            parameter,
+                        )
+                        outcome = classify_failure(stderr, errcode)
+                    outcome_rows.append({
+                        "problem": problem,
+                        "framework": names[measurement["framework"]],
+                        "outcome": outcome,
+                    })
+    outcome_rows.sort(key=lambda row: (row["problem"], row["framework"], row["outcome"]))
+    return outcome_rows
 
 
 def write_csv(path: Path, columns: list[str], rows: list[dict]) -> None:
@@ -127,23 +246,30 @@ def main() -> None:
         tree = read_url(f"https://api.github.com/repos/{REPOSITORY}/git/trees/main?recursive=1")
         path = latest_results_path(tree)
         commit = tree["sha"]
-        raw = f"https://raw.githubusercontent.com/{REPOSITORY}/{commit}"
+        raw = f"https://github.com/{REPOSITORY}/raw/{commit}"
         results = read_url(f"{raw}/{path}")
         metadata_path = posixpath.normpath(posixpath.join(posixpath.dirname(path), results["metadata"]))
         metadata = read_url(f"{raw}/{metadata_path}")
         source = {"commit": commit, "resultsUrl": f"https://github.com/{REPOSITORY}/blob/{commit}/{path}"}
 
     result_rows, benchmark_rows, tags = build_tables(results, metadata)
+    outcome_rows = build_outcomes(results, benchmark_rows)
     args.output_dir.mkdir(parents=True, exist_ok=True)
     write_csv(args.output_dir / "results.csv", RESULT_COLUMNS, result_rows)
     write_csv(args.output_dir / "benchmarks.csv", DATASET_COLUMNS + tags, benchmark_rows)
+    write_csv(args.output_dir / "outcomes.csv", OUTCOME_COLUMNS, outcome_rows)
     # Small provenance record for the plot's source link; all plotting data is CSV.
     run = {"run": results["run"], "frameworks": sorted(f["name"] for f in results["frameworks"].values()), **source}
+    if (timeout := failure_time(results)) is not None:
+        run["timeout"] = timeout
     (args.output_dir / "run.json").write_text(json.dumps(run, indent=2) + "\n", encoding="utf-8")
     if args.metadata_output:
         args.metadata_output.parent.mkdir(parents=True, exist_ok=True)
         args.metadata_output.write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
-    print(f"Wrote {len(result_rows)} measurements and {len(benchmark_rows)} problems with {len(tags)} tags to {args.output_dir}")
+    print(
+        f"Wrote {len(result_rows)} measurements, {len(outcome_rows)} outcomes, "
+        f"and {len(benchmark_rows)} problems with {len(tags)} tags to {args.output_dir}"
+    )
 
 
 if __name__ == "__main__":

@@ -31,13 +31,14 @@ export function buildProfile(results, benchmarks, frameworkNames = results.map((
     for (const [framework, value] of runtimes) {
       const ratio = value / best;
       if (!Number.isFinite(ratio)) throw new Error("Nonfinite runtime ratio");
-      if (ratio > 200) continue;
+      // Keep the true ratio. The plot pins anything above 10,000× to the right edge.
       series[framework].push([i, ratio]);
-      xMax = Math.max(xMax, ratio);
+      xMax = Math.max(xMax, Math.min(ratio, 10000));
     }
   });
   for (const points of Object.values(series)) points.sort((a, b) => a[1] - b[1]);
-  return {problems, series, xMax};
+  const solvable = values.map((byFramework) => byFramework.size > 0);
+  return {problems, series, xMax, solvable};
 }
 
 function median(values) {

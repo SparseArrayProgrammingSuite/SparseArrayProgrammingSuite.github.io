@@ -7,22 +7,45 @@
 @import "minimal-mistakes/skins/default";
 @import "minimal-mistakes";
 
-// Keep page content near the viewport edge instead of centering it in the
-// theme's 1280px content shell.
+// Use a wide, centered content shell so the masthead (SAPS logo on the left,
+// nav links on the right) and wide pages align flush at every viewport width.
+#main,
+.masthead__inner-wrap {
+  max-width: 1480px;
+  margin-inline: auto;
+  box-sizing: border-box;
+}
+
 #main {
-  max-width: none;
-  margin-inline: 0;
   padding-inline: 2rem;
+}
+
+// Minimal Mistakes' `classes: wide` drops only the right padding while leaving
+// `.page` floated right at `calc(100% - 300px)` for a left sidebar that these
+// pages don't have; let wide pages fill `#main` cleanly.
+.wide .page {
+  float: none;
+  width: 100%;
+  margin-inline: 0;
+  padding-inline: 0;
+
+  .page__inner-wrap {
+    float: none;
+  }
+}
+
+.masthead__inner-wrap {
+  padding: 0.35rem 2rem;
 }
 
 @media (max-width: 42rem) {
   #main {
     padding-inline: 1.1rem;
   }
-}
 
-.masthead__inner-wrap {
-  padding: 0.35rem 0.75rem;
+  .masthead__inner-wrap {
+    padding: 0.35rem 1.1rem;
+  }
 }
 
 .greedy-nav .site-title.saps-brand {

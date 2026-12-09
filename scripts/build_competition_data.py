@@ -14,7 +14,6 @@ import math
 import os
 import posixpath
 import re
-import sys
 from pathlib import Path
 from urllib.request import Request, urlopen
 
@@ -77,22 +76,16 @@ def record_tags(record: dict) -> set[str]:
     return {tag for field in ("tags", "suites", "statistics", "topics") for tag in record.get(field) or []}
 
 
-def metadata_tags(
-    metadata: dict,
-) -> tuple[dict[tuple[str, str, str], set[str]], dict[tuple[str, str], set[str]], dict[str, set[str]]]:
-    by_dataset = {}
-    by_generator = {}
-    by_benchmark = {}
+def dataset_tags(metadata: dict) -> dict[tuple[str, str, str], set[str]]:
+    tags = {}
     for benchmark in metadata["benchmarks"]:
         b_tags = record_tags(benchmark)
-        by_benchmark[benchmark["name"]] = b_tags
         for generator in benchmark.get("generators", []):
             g_tags = b_tags | record_tags(generator)
-            by_generator[(benchmark["name"], generator["name"])] = g_tags
             for dataset in generator.get("datasets", []):
                 key = (benchmark["name"], generator["name"], dataset["name"])
-                by_dataset[key] = g_tags | record_tags(dataset)
-    return by_dataset, by_generator, by_benchmark
+                tags[key] = g_tags | record_tags(dataset)
+    return tags
 
 
 def build_tables(results: dict, metadata: dict) -> tuple[list[dict], list[dict], list[str]]:
@@ -102,34 +95,22 @@ def build_tables(results: dict, metadata: dict) -> tuple[list[dict], list[dict],
     and missing/nonfinite values are omitted from results, but not descriptions.
     Numeric values retain their original units, including zero and negative values.
     """
-    tags, generator_tags, benchmark_tags = metadata_tags(metadata)
+    tags = dataset_tags(metadata)
     names = {key: framework["name"] for key, framework in results["frameworks"].items()}
     if len(set(names.values())) != len(names):
         raise ValueError("Framework names must be unique within a competition run")
     result_rows = []
     descriptions = {}
+    missing: set[tuple[str, str, str]] = set()
     for benchmark in results["benchmarks"]:
         for generator in benchmark.get("generators", []):
             for dataset in generator.get("datasets", []):
                 key = (benchmark["name"], generator["name"], dataset["name"])
-                if key in tags:
-                    inherited_tags = tags[key]
-                elif key[:2] in generator_tags:
-                    inherited_tags = generator_tags[key[:2]]
-                    print(
-                        f"Warning: Missing dataset metadata for {key!r}; falling back to generator/benchmark tags",
-                        file=sys.stderr,
-                    )
-                elif key[0] in benchmark_tags:
-                    inherited_tags = benchmark_tags[key[0]]
-                    print(
-                        f"Warning: Missing generator metadata for {key!r}; falling back to benchmark tags",
-                        file=sys.stderr,
-                    )
-                else:
-                    raise ValueError(f"Missing tag metadata for {key!r}")
+                if key not in tags:
+                    missing.add(key)
+                    continue
                 descriptions.setdefault(key, set()).update(
-                    inherited_tags | record_tags(benchmark) | record_tags(generator) | record_tags(dataset)
+                    tags[key] | record_tags(benchmark) | record_tags(generator) | record_tags(dataset)
                 )
                 for measurement in dataset.get("results", []):
                     value = measurement.get("result")
@@ -141,6 +122,9 @@ def build_tables(results: dict, metadata: dict) -> tuple[list[dict], list[dict],
                         "metric": measurement["metric"],
                         "value": value,
                     })
+    if missing:
+        listed = "\n".join(f"  - {key!r}" for key in sorted(missing))
+        raise ValueError(f"Missing tag metadata for {len(missing)} dataset(s):\n{listed}")
     if not descriptions:
         raise ValueError("The competition run contains no datasets")
     tag_names = sorted({tag for problem_tags in descriptions.values() for tag in problem_tags})

@@ -90,6 +90,20 @@ class TablesTest(unittest.TestCase):
         self.assertEqual(saved[0]["value"], "4")
         self.assertNotIn("status", saved[0])
 
+    def test_missing_dataset_or_generator_fails_loudly_with_all_keys(self):
+        self.results["benchmarks"][0]["generators"][0]["datasets"].append(
+            {"name": "removed_dataset", "results": [measurement("a", 5)]}
+        )
+        self.results["benchmarks"][0]["generators"].append(
+            {"name": "removed_gen", "datasets": [{"name": "d", "results": [measurement("b", 3)]}]}
+        )
+        with self.assertRaises(ValueError) as ctx:
+            build_tables(self.results, self.metadata)
+        message = str(ctx.exception)
+        self.assertIn("Missing tag metadata for 2 dataset(s)", message)
+        self.assertIn("('A', 'g', 'removed_dataset')", message)
+        self.assertIn("('A', 'removed_gen', 'd')", message)
+
     def test_missing_metadata_and_empty_results_fail_visibly(self):
         with self.assertRaisesRegex(ValueError, "Missing tag metadata"):
             build_tables(self.results, {"benchmarks": []})

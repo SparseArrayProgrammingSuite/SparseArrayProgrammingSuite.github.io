@@ -23,13 +23,6 @@
     </div>
   {% endif %}
 
-  {% if benchmark.notes and benchmark.notes != "" %}
-    <div class="benchmark-meta benchmark-meta--top">
-      <span class="benchmark-meta__label">Notes</span>
-      <div>{{ benchmark.notes | markdownify }}</div>
-    </div>
-  {% endif %}
-
   {% if benchmark.correctness and benchmark.correctness != "" %}
     <div class="benchmark-meta benchmark-meta--top">
       <span class="benchmark-meta__label">Correctness</span>
@@ -80,13 +73,6 @@
               <div class="benchmark-meta benchmark-meta--top">
                 <span class="benchmark-meta__label">ACM CCS</span>
                 <div class="ccs-concepts">{{ generator.concepts | replace: "~", " › " }}</div>
-              </div>
-            {% endif %}
-
-            {% if generator.notes and generator.notes != "" %}
-              <div class="benchmark-meta benchmark-meta--top">
-                <span class="benchmark-meta__label">Notes</span>
-                <div>{{ generator.notes | markdownify }}</div>
               </div>
             {% endif %}
 

@@ -1,6 +1,7 @@
 import copy
 import csv
 import hashlib
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -13,6 +14,7 @@ from scripts.build_competition_data import (
     download_verified,
     latest_run,
     latex_to_markdown,
+    load_results,
     results_url,
     run_commit,
     write_csv,
@@ -167,6 +169,33 @@ class CatalogTest(unittest.TestCase):
         self.assertEqual(benchmark["generators"][0]["notes"], "\u201cn\u201d")
         self.assertEqual(benchmark["generators"][0]["datasets"][0]["description"], "a~b")
         self.assertEqual(metadata["benchmarks"][0]["correctness"], "x~\\cite{k}")
+
+
+class LoadResultsTest(unittest.TestCase):
+    def test_diagnostics_keep_only_the_failures_categories(self):
+        failed = {"framework": "a", "status": "failed", "metric": "time", "result": None, "diagnostics": "d1"}
+        results = {
+            "run": "run_10",
+            "frameworks": {"a": {"name": "Alpha"}},
+            "diagnostics": {
+                "d1": {"parameters": [["g.x"], ["g.y"]], "errcode": 1,
+                       "stderr": "For parameters: g.x\nMemoryError\nFor parameters: g.y\nTypeError"},
+                "d2": {"parameters": [["g.z"]], "errcode": 1, "stderr": "huge output of a run that passed"},
+            },
+            "benchmarks": [{"name": "A", "generators": [{"name": "g", "datasets": [
+                {"name": "x", "results": [failed]},
+                {"name": "y", "results": [failed]},
+                {"name": "z", "results": [{**failed, "status": "ok", "result": 1.5, "diagnostics": "d2"}]},
+            ]}]}],
+            "metadata": "../../metadata.json",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "results.json"
+            path.write_text(json.dumps(results))
+            loaded = load_results(path)
+        self.assertEqual(loaded["diagnostics"], {"d1": {"outcomes": {"g.x": "oom", "g.y": "type_error"}}})
+        self.assertEqual(loaded["benchmarks"], results["benchmarks"])
+        self.assertEqual((loaded["run"], loaded["metadata"]), ("run_10", "../../metadata.json"))
 
 
 class DownloadTest(unittest.TestCase):

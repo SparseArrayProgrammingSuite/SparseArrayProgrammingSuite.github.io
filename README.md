@@ -9,6 +9,7 @@ With Node.js 22 and Python 3.12 installed:
 
 ```sh
 npm ci
+python3 -m pip install -r requirements.txt
 npm run data
 npm run dev
 ```
@@ -19,8 +20,8 @@ suite's S3 bucket, checking the SHA-256 that `history.json` records. The run's
 tags come from `metadata.json` at the suite commit that measured it (falling back
 to `main`'s if that commit is gone), and the CSVs below are written to
 `docs/data/`. Observable reads those files. Run `npm run data` again to refresh
-the snapshot. The latest `results.json` is several gigabytes, and the build holds
-it in memory (about 12 GB at peak).
+the snapshot. The latest `results.json` is several gigabytes, and the build streams
+it, keeping only each failure's category, so memory stays small.
 
 To use previously downloaded inputs:
 

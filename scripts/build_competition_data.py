@@ -27,6 +27,10 @@ from urllib.request import Request, urlopen
 
 import ijson
 
+# ijson copies a string that spans its read buffer once per buffer, so its default
+# 64 KB buffer makes the 100 MB stderr of some diagnostics take quadratic time.
+STREAM_BUFFER = 64 << 20
+
 REPOSITORY = "SparseArrayProgrammingSuite/SparseArrayProgrammingSuite"
 RESULTS_BUCKET = "https://sparse-array-programming-suite.s3.amazonaws.com"
 RUN_NAME = re.compile(r"run_(\d+)")
@@ -185,8 +189,13 @@ def failure_time(results: dict) -> float | None:
     return value if math.isfinite(value) and value > 0 else None
 
 
-def diagnostic_outcomes(run: dict) -> dict:
-    """A diagnostic's failure category, per parameter, in place of its stderr.
+def needs_classification(measurement: dict) -> bool:
+    """Whether a measurement's outcome comes from its diagnostic's stderr."""
+    return measurement["status"] == "failed" and measurement.get("reason") != "nonfinite"
+
+
+def diagnostic_outcomes(run: dict, parameters: set[str]) -> dict:
+    """A diagnostic's failure category for the given parameters, without its stderr.
 
     A diagnostic covering one parameter is classified from all its stderr and
     its exit code. One covering several splits its stderr at ASV's "For
@@ -202,7 +211,7 @@ def diagnostic_outcomes(run: dict) -> dict:
             lines = sections.setdefault(line.removeprefix("For parameters: "), [])
         else:
             lines.append(line)
-    return {"outcomes": {parameter: classify_failure("\n".join(lines), None) for parameter, lines in sections.items()}}
+    return {"outcomes": {parameter: classify_failure("\n".join(sections.get(parameter, [])), None) for parameter in parameters}}
 
 
 def failure_outcome(outcomes: dict | None, parameter: str) -> str:
@@ -211,39 +220,48 @@ def failure_outcome(outcomes: dict | None, parameter: str) -> str:
     return (outcomes or {}).get("outcomes", {}).get(parameter) or classify_failure("", None)
 
 
-def load_results(path: Path) -> dict:
-    """Read results.json, replacing each diagnostic's stderr by its outcomes.
-
-    The stderr is nearly all of the file, which can be gigabytes, so the file is
-    parsed as a stream and each diagnostic is condensed as soon as it is read.
-    """
-    results: dict = {}
+def _top_level_except(handle, skipped: str):
+    """Yield results.json's top-level items, without building `skipped`."""
     key = builder = None
     depth = 0
+    for prefix, event, value in ijson.parse(handle, buf_size=STREAM_BUFFER, use_float=True):
+        if not prefix:
+            if event == "map_key":
+                key = value
+            continue
+        if key == skipped:
+            continue
+        if builder is None:
+            builder = ijson.ObjectBuilder()
+        builder.event(event, value)
+        depth += event in ("start_map", "start_array")
+        depth -= event in ("end_map", "end_array")
+        if depth == 0:
+            yield key, builder.value
+            builder = None
+
+
+def load_results(path: Path) -> dict:
+    """Read results.json, keeping only the failure categories of its diagnostics.
+
+    Diagnostics' stderr is nearly all of the file, which can be gigabytes, so the
+    file is streamed twice: once for everything else, which says which failed
+    measurements need a category, then once to classify just those diagnostics.
+    """
     with path.open("rb") as handle:
-        for prefix, event, value in ijson.parse(handle, use_float=True):
-            if not prefix:
-                if event == "map_key":
-                    key = value
-                continue
-            if key == "diagnostics" and depth == 0:
-                # The diagnostics map itself: its keys start each diagnostic.
-                results.setdefault("diagnostics", {})
-                if event == "map_key":
-                    diagnostic, builder = value, ijson.ObjectBuilder()
-                    depth = 1
-                continue
-            if builder is None:
-                builder = ijson.ObjectBuilder()
-            builder.event(event, value)
-            depth += event in ("start_map", "start_array")
-            depth -= event in ("end_map", "end_array")
-            if key == "diagnostics":
-                if depth == 1 and event == "end_map":
-                    results["diagnostics"][diagnostic] = diagnostic_outcomes(builder.value)
-                    builder, depth = None, 0
-            elif depth == 0:
-                results[key], builder = builder.value, None
+        results = dict(_top_level_except(handle, "diagnostics"))
+    needed: dict[str, set[str]] = {}
+    for benchmark in results.get("benchmarks", []):
+        for generator in benchmark.get("generators", []):
+            for dataset in generator.get("datasets", []):
+                for measurement in dataset.get("results", []):
+                    if needs_classification(measurement) and measurement.get("diagnostics"):
+                        needed.setdefault(measurement["diagnostics"], set()).add(f"{generator['name']}.{dataset['name']}")
+    results["diagnostics"] = {}
+    with path.open("rb") as handle:
+        for diagnostic, run in ijson.kvitems(handle, "diagnostics", buf_size=STREAM_BUFFER, use_float=True):
+            if diagnostic in needed:
+                results["diagnostics"][diagnostic] = diagnostic_outcomes(run, needed[diagnostic])
     return results
 
 
@@ -280,12 +298,12 @@ def build_outcomes(results: dict, benchmark_rows: list[dict]) -> list[dict]:
                     status = measurement["status"]
                     if status.endswith("_timeout"):
                         outcome = "timeout"
-                    elif status != "failed":
-                        outcome = status
-                    elif measurement.get("reason") == "nonfinite":
+                    elif needs_classification(measurement):
+                        outcome = failure_outcome(diagnostics.get(measurement.get("diagnostics")), parameter)
+                    elif status == "failed":
                         outcome = "nonfinite"
                     else:
-                        outcome = failure_outcome(diagnostics.get(measurement.get("diagnostics")), parameter)
+                        outcome = status
                     outcome_rows.append({
                         "problem": problem,
                         "framework": names[measurement["framework"]],

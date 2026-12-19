@@ -1,10 +1,24 @@
 import copy
 import csv
+import hashlib
+import json
 import tempfile
 import unittest
 from pathlib import Path
 
-from scripts.build_competition_data import DATASET_COLUMNS, RESULT_COLUMNS, build_tables, latest_results_path, write_csv
+from scripts.build_competition_data import (
+    DATASET_COLUMNS,
+    RESULT_COLUMNS,
+    build_tables,
+    catalog_metadata,
+    download_verified,
+    latest_run,
+    latex_to_markdown,
+    load_results,
+    results_url,
+    run_commit,
+    write_csv,
+)
 
 
 def measurement(framework, value, status="ok", metric="time"):
@@ -113,20 +127,88 @@ class TablesTest(unittest.TestCase):
 
 
 class LatestRunTest(unittest.TestCase):
-    def test_numeric_order_and_only_aggregated_result_files(self):
-        tree = {"tree": [
-            {"type": "blob", "path": "competition/run_9/results.json"},
-            {"type": "blob", "path": "competition/run_10/results.json"},
-            {"type": "tree", "path": "competition/run_12"},
-            {"type": "blob", "path": "competition/run_11/task_0/results.json"},
-        ]}
-        self.assertEqual(latest_results_path(tree), "competition/run_10/results.json")
+    def test_numeric_order_and_only_numbered_runs(self):
+        history = {"run_9": {}, "run_10": {}, "run_local": {}}
+        self.assertEqual(latest_run(history), "run_10")
 
-    def test_missing_and_truncated_trees_fail(self):
-        with self.assertRaisesRegex(ValueError, "No competition"):
-            latest_results_path({"tree": []})
-        with self.assertRaisesRegex(ValueError, "truncated"):
-            latest_results_path({"tree": [], "truncated": True})
+    def test_empty_history_fails(self):
+        with self.assertRaisesRegex(ValueError, "no competition runs"):
+            latest_run({"run_local": {}})
+
+    def test_results_are_addressed_by_digest(self):
+        self.assertEqual(
+            results_url("run_10", {"sha256": "abc", "size": 1}),
+            "https://sparse-array-programming-suite.s3.amazonaws.com/competition/run_10/abc/results.json",
+        )
+
+    def test_run_commit_is_the_most_common_source_commit(self):
+        sources = {"a": {"commit_hash": "old"}, "b": {"commit_hash": "new"}, "c": {"commit_hash": "new"}}
+        self.assertEqual(run_commit({"sources": sources}), "new")
+        with self.assertRaisesRegex(ValueError, "no source commit"):
+            run_commit({"sources": {}})
+
+
+class CatalogTest(unittest.TestCase):
+    def test_latex_prose_becomes_plain_text_and_math_becomes_kramdown_math(self):
+        self.assertEqual(
+            latex_to_markdown(r"error of $3dD^2\epsilon$~\cite[(2.6)]{higham}, ``active'' Lax--Friedrichs, 5\% \texttt{x}"),
+            "error of $$3dD^2\\epsilon$$, \u201cactive\u201d Lax\u2013Friedrichs, 5% `x`",
+        )
+
+    def test_math_keeps_its_markup(self):
+        self.assertEqual(latex_to_markdown(r"$\|b - Ax\|$ and $C_{ik}$~x"), r"$$\|b - Ax\|$$ and $$C_{ik}$$" + "\u00a0x")
+
+    def test_catalog_converts_benchmark_and_generator_text_only(self):
+        metadata = {"benchmarks": [{
+            "name": "a~b", "correctness": "x~\\cite{k}", "notes": "",
+            "generators": [{"name": "g", "notes": "``n''", "datasets": [{"description": "a~b"}]}],
+        }]}
+        catalog = catalog_metadata(metadata)
+        benchmark = catalog["benchmarks"][0]
+        self.assertEqual((benchmark["name"], benchmark["correctness"]), ("a~b", "x"))
+        self.assertEqual(benchmark["generators"][0]["notes"], "\u201cn\u201d")
+        self.assertEqual(benchmark["generators"][0]["datasets"][0]["description"], "a~b")
+        self.assertEqual(metadata["benchmarks"][0]["correctness"], "x~\\cite{k}")
+
+
+class LoadResultsTest(unittest.TestCase):
+    def test_diagnostics_keep_only_the_failures_categories(self):
+        failed = {"framework": "a", "status": "failed", "metric": "time", "result": None, "diagnostics": "d1"}
+        results = {
+            "run": "run_10",
+            "frameworks": {"a": {"name": "Alpha"}},
+            "diagnostics": {
+                "d1": {"parameters": [["g.x"], ["g.y"]], "errcode": 1,
+                       "stderr": "For parameters: g.x\nMemoryError\nFor parameters: g.y\nTypeError"},
+                "d2": {"parameters": [["g.z"]], "errcode": 1, "stderr": "huge output of a run that passed"},
+            },
+            "benchmarks": [{"name": "A", "generators": [{"name": "g", "datasets": [
+                {"name": "x", "results": [failed]},
+                {"name": "y", "results": [failed]},
+                {"name": "z", "results": [{**failed, "status": "ok", "result": 1.5, "diagnostics": "d2"}]},
+            ]}]}],
+            "metadata": "../../metadata.json",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "results.json"
+            path.write_text(json.dumps(results))
+            loaded = load_results(path)
+        self.assertEqual(loaded["diagnostics"], {"d1": {"outcomes": {"g.x": "oom", "g.y": "type_error"}}})
+        self.assertEqual(loaded["benchmarks"], results["benchmarks"])
+        self.assertEqual((loaded["run"], loaded["metadata"]), ("run_10", "../../metadata.json"))
+
+
+class DownloadTest(unittest.TestCase):
+    def test_download_checks_the_recorded_digest_and_size(self):
+        with tempfile.TemporaryDirectory() as directory:
+            remote = Path(directory) / "remote.json"
+            remote.write_bytes(b'{"run": "run_10"}')
+            entry = {"sha256": hashlib.sha256(remote.read_bytes()).hexdigest(), "size": remote.stat().st_size}
+            local = Path(directory) / "results.json"
+            download_verified(remote.as_uri(), entry, local)
+            self.assertEqual(local.read_bytes(), remote.read_bytes())
+            with self.assertRaisesRegex(ValueError, "does not match"):
+                download_verified(remote.as_uri(), {**entry, "sha256": "0" * 64}, local)
 
 
 if __name__ == "__main__":

@@ -3,3 +3,7 @@
 <link rel="icon" href="{{ '/assets/icons/icon-512.png' | relative_url }}" type="image/png" sizes="512x512">
 <link rel="icon" href="{{ '/assets/SAPSIcon.svg' | relative_url }}" type="image/svg+xml" sizes="any">
 <link rel="apple-touch-icon" href="{{ '/assets/icons/apple-touch-icon.png' | relative_url }}" sizes="180x180">
+{% if page.mathjax %}
+<script>window.MathJax = { tex: { inlineMath: [["\\(", "\\)"]] } };</script>
+<script defer src="https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-chtml.js"></script>
+{% endif %}

@@ -1,24 +1,35 @@
 #!/usr/bin/env python3
 """Convert a competition results.json and its metadata into plotting CSVs.
 
-Without --results, fetch the latest competition run from the suite's main branch.
+Without --results, fetch the latest competition run listed in history.json on the
+suite's main branch. history.json gives each run's results.json by SHA-256; the
+file itself is in the suite's S3 bucket. The run's tags come from metadata.json at
+the suite commit the run measured, and the benchmark catalog from main's.
 GitHub Actions runs this before Observable builds; no data is fetched by the plot.
 """
 
 from __future__ import annotations
 
 import argparse
+import collections
 import csv
+import hashlib
 import json
 import math
 import os
 import posixpath
 import re
+import sys
+import tempfile
 from pathlib import Path
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
+import ijson
+
 REPOSITORY = "SparseArrayProgrammingSuite/SparseArrayProgrammingSuite"
-RUN_RESULTS = re.compile(r"competition/run_(\d+)/results\.json")
+RESULTS_BUCKET = "https://sparse-array-programming-suite.s3.amazonaws.com"
+RUN_NAME = re.compile(r"run_(\d+)")
 RESULT_COLUMNS = ["framework", "benchmark", "generator", "dataset", "metric", "value"]
 DATASET_COLUMNS = ["benchmark", "generator", "dataset"]
 OUTCOME_COLUMNS = ["problem", "framework", "outcome"]
@@ -49,27 +60,50 @@ ERRCODE_FALLBACK = {
 }
 
 
-def latest_results_path(tree: dict) -> str:
-    if tree.get("truncated"):
-        raise ValueError("GitHub returned a truncated file tree; cannot determine the latest run")
-    candidates = [
-        (int(match[1]), entry["path"])
-        for entry in tree["tree"]
-        if entry["type"] == "blob" and (match := RUN_RESULTS.fullmatch(entry["path"]))
-    ]
-    if not candidates:
-        raise ValueError("No competition/run_*/results.json found on main")
-    return max(candidates)[1]
+def latest_run(history: dict) -> str:
+    """The highest numbered run that history.json lists."""
+    runs = [(int(match[1]), run) for run in history if (match := RUN_NAME.fullmatch(run))]
+    if not runs:
+        raise ValueError("history.json lists no competition runs")
+    return max(runs)[1]
 
 
-def read_url(url: str) -> dict:
+def results_url(run: str, entry: dict) -> str:
+    return f"{RESULTS_BUCKET}/competition/{run}/{entry['sha256']}/results.json"
+
+
+def run_commit(results: dict) -> str:
+    """The suite commit that measured most of the run's results."""
+    commits = collections.Counter(
+        source["commit_hash"] for source in (results.get("sources") or {}).values() if source.get("commit_hash")
+    )
+    if not commits:
+        raise ValueError("The competition run records no source commit")
+    return commits.most_common(1)[0][0]
+
+
+def _request(url: str) -> Request:
     headers = {"User-Agent": "SAPS-leaderboard-build"}
     token = os.environ.get("GITHUB_TOKEN")
     if token and url.startswith("https://api.github.com/"):
         headers["Authorization"] = f"Bearer {token}"
-    request = Request(url, headers=headers)
-    with urlopen(request, timeout=300) as response:
+    return Request(url, headers=headers)
+
+
+def read_url(url: str) -> dict:
+    with urlopen(_request(url), timeout=300) as response:
         return json.load(response)
+
+
+def download_verified(url: str, entry: dict, path: Path) -> None:
+    """Save url to path, checking the SHA-256 and size history.json records."""
+    digest = hashlib.sha256()
+    with urlopen(_request(url), timeout=300) as response, path.open("wb") as handle:
+        while chunk := response.read(1 << 24):
+            digest.update(chunk)
+            handle.write(chunk)
+    if digest.hexdigest() != entry["sha256"] or path.stat().st_size != entry["size"]:
+        raise ValueError(f"{url} does not match its SHA-256 and size in history.json")
 
 
 def record_tags(record: dict) -> set[str]:
@@ -151,12 +185,16 @@ def failure_time(results: dict) -> float | None:
     return value if math.isfinite(value) and value > 0 else None
 
 
-def failure_output(run: dict | None, parameter: str) -> tuple[str, int | None]:
-    if not run:
-        return "", None
+def diagnostic_outcomes(run: dict) -> dict:
+    """A diagnostic's failure category, per parameter, in place of its stderr.
+
+    A diagnostic covering one parameter is classified from all its stderr and
+    its exit code. One covering several splits its stderr at ASV's "For
+    parameters:" lines, and classifies each parameter's section alone.
+    """
     stderr = run.get("stderr") or ""
     if len(run.get("parameters") or []) <= 1:
-        return stderr, run.get("errcode")
+        return {"outcome": classify_failure(stderr, run.get("errcode"))}
     sections: dict[str, list[str]] = {}
     lines: list[str] = []
     for line in stderr.splitlines():
@@ -164,7 +202,49 @@ def failure_output(run: dict | None, parameter: str) -> tuple[str, int | None]:
             lines = sections.setdefault(line.removeprefix("For parameters: "), [])
         else:
             lines.append(line)
-    return "\n".join(sections.get(parameter, [])), None
+    return {"outcomes": {parameter: classify_failure("\n".join(lines), None) for parameter, lines in sections.items()}}
+
+
+def failure_outcome(outcomes: dict | None, parameter: str) -> str:
+    if outcomes and "outcome" in outcomes:
+        return outcomes["outcome"]
+    return (outcomes or {}).get("outcomes", {}).get(parameter) or classify_failure("", None)
+
+
+def load_results(path: Path) -> dict:
+    """Read results.json, replacing each diagnostic's stderr by its outcomes.
+
+    The stderr is nearly all of the file, which can be gigabytes, so the file is
+    parsed as a stream and each diagnostic is condensed as soon as it is read.
+    """
+    results: dict = {}
+    key = builder = None
+    depth = 0
+    with path.open("rb") as handle:
+        for prefix, event, value in ijson.parse(handle, use_float=True):
+            if not prefix:
+                if event == "map_key":
+                    key = value
+                continue
+            if key == "diagnostics" and depth == 0:
+                # The diagnostics map itself: its keys start each diagnostic.
+                results.setdefault("diagnostics", {})
+                if event == "map_key":
+                    diagnostic, builder = value, ijson.ObjectBuilder()
+                    depth = 1
+                continue
+            if builder is None:
+                builder = ijson.ObjectBuilder()
+            builder.event(event, value)
+            depth += event in ("start_map", "start_array")
+            depth -= event in ("end_map", "end_array")
+            if key == "diagnostics":
+                if depth == 1 and event == "end_map":
+                    results["diagnostics"][diagnostic] = diagnostic_outcomes(builder.value)
+                    builder, depth = None, 0
+            elif depth == 0:
+                results[key], builder = builder.value, None
+    return results
 
 
 def classify_failure(stderr: str | None, errcode) -> str:
@@ -205,11 +285,7 @@ def build_outcomes(results: dict, benchmark_rows: list[dict]) -> list[dict]:
                     elif measurement.get("reason") == "nonfinite":
                         outcome = "nonfinite"
                     else:
-                        stderr, errcode = failure_output(
-                            diagnostics.get(measurement.get("diagnostics")),
-                            parameter,
-                        )
-                        outcome = classify_failure(stderr, errcode)
+                        outcome = failure_outcome(diagnostics.get(measurement.get("diagnostics")), parameter)
                     outcome_rows.append({
                         "problem": problem,
                         "framework": names[measurement["framework"]],
@@ -217,6 +293,49 @@ def build_outcomes(results: dict, benchmark_rows: list[dict]) -> list[dict]:
                     })
     outcome_rows.sort(key=lambda row: (row["problem"], row["framework"], row["outcome"]))
     return outcome_rows
+
+
+CATALOG_TEXT_FIELDS = ("description", "notes", "correctness", "ai_disclosure")
+MATH = re.compile(r"(\$[^$]+\$)")
+PROSE_MARKUP = [
+    # Citation keys refer to the paper's bibliography, which the site lacks.
+    (re.compile(r"~?\\cite(?:\[[^\]]*\])?\{[^}]*\}"), ""),
+    (re.compile(r"\\texttt\{([^}]*)\}"), r"`\1`"),
+    (re.compile(r"\\%"), "%"),
+    (re.compile(r"``"), "\u201c"),
+    (re.compile(r"''"), "\u201d"),
+    (re.compile(r"---"), "\u2014"),
+    (re.compile(r"--"), "\u2013"),
+    (re.compile(r"~"), "\u00a0"),
+]
+
+
+def latex_to_markdown(text: str) -> str:
+    """Make the suite's LaTeX-flavored text readable as kramdown.
+
+    Inline $math$ becomes kramdown's $$math$$, which the benchmarks page
+    typesets with MathJax; prose markup becomes plain characters.
+    """
+    pieces = MATH.split(text)
+    for index, piece in enumerate(pieces):
+        if index % 2:
+            pieces[index] = f"${piece}$"
+        else:
+            for pattern, replacement in PROSE_MARKUP:
+                piece = pattern.sub(replacement, piece)
+            pieces[index] = piece
+    return "".join(pieces)
+
+
+def catalog_metadata(metadata: dict) -> dict:
+    """The metadata the benchmarks page lists, with its text made web-ready."""
+    catalog = json.loads(json.dumps(metadata))
+    for benchmark in catalog["benchmarks"]:
+        for record in [benchmark, *benchmark.get("generators", [])]:
+            for field in CATALOG_TEXT_FIELDS:
+                if isinstance(record.get(field), str):
+                    record[field] = latex_to_markdown(record[field])
+    return catalog
 
 
 def write_csv(path: Path, columns: list[str], rows: list[dict]) -> None:
@@ -232,25 +351,36 @@ def main() -> None:
     parser.add_argument("--results", type=Path, help="Use a local results.json instead of fetching main")
     parser.add_argument("--metadata", type=Path, help="Local metadata (defaults to the path referenced by --results)")
     parser.add_argument("--output-dir", type=Path, default=Path("docs/data"))
-    parser.add_argument("--metadata-output", type=Path, help="Also save the fetched metadata for Jekyll")
+    parser.add_argument("--metadata-output", type=Path, help="Also save the benchmark catalog metadata for Jekyll")
     args = parser.parse_args()
     if args.metadata and not args.results:
         parser.error("--metadata requires --results")
 
     if args.results:
-        results = json.loads(args.results.read_text(encoding="utf-8"))
+        results = load_results(args.results)
         metadata_path = args.metadata or args.results.parent / results["metadata"]
-        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-        source = {"resultsUrl": f"https://github.com/{REPOSITORY}/tree/main/competition/{results['run']}"}
+        metadata = catalog = json.loads(metadata_path.read_text(encoding="utf-8"))
+        source = {"resultsUrl": f"https://github.com/{REPOSITORY}/blob/main/history.json"}
     else:
-        tree = read_url(f"https://api.github.com/repos/{REPOSITORY}/git/trees/main?recursive=1")
-        path = latest_results_path(tree)
-        commit = tree["sha"]
-        raw = f"https://github.com/{REPOSITORY}/raw/{commit}"
-        results = read_url(f"{raw}/{path}")
-        metadata_path = posixpath.normpath(posixpath.join(posixpath.dirname(path), results["metadata"]))
-        metadata = read_url(f"{raw}/{metadata_path}")
-        source = {"commit": commit, "resultsUrl": f"https://github.com/{REPOSITORY}/blob/{commit}/{path}"}
+        main_commit = read_url(f"https://api.github.com/repos/{REPOSITORY}/commits/main")["sha"]
+        main_raw = f"https://github.com/{REPOSITORY}/raw/{main_commit}"
+        history = read_url(f"{main_raw}/history.json")
+        run = latest_run(history)
+        url = results_url(run, history[run]["results.json"])
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "results.json"
+            download_verified(url, history[run]["results.json"], path)
+            results = load_results(path)
+        catalog = read_url(f"{main_raw}/metadata.json")
+        # results["metadata"] is relative to the run directory, competition/<run>.
+        metadata_path = posixpath.normpath(posixpath.join(f"competition/{run}", results["metadata"]))
+        commit = run_commit(results)
+        try:
+            metadata = read_url(f"https://github.com/{REPOSITORY}/raw/{commit}/{metadata_path}")
+        except HTTPError as error:
+            print(f"warning: no {metadata_path} at the run's commit {commit} ({error}); using main's", file=sys.stderr)
+            metadata = catalog
+        source = {"commit": commit, "resultsUrl": url}
 
     result_rows, benchmark_rows, tags = build_tables(results, metadata)
     outcome_rows = build_outcomes(results, benchmark_rows)
@@ -265,7 +395,7 @@ def main() -> None:
     (args.output_dir / "run.json").write_text(json.dumps(run, indent=2) + "\n", encoding="utf-8")
     if args.metadata_output:
         args.metadata_output.parent.mkdir(parents=True, exist_ok=True)
-        args.metadata_output.write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
+        args.metadata_output.write_text(json.dumps(catalog_metadata(catalog), indent=2) + "\n", encoding="utf-8")
     print(
         f"Wrote {len(result_rows)} measurements, {len(outcome_rows)} outcomes, "
         f"and {len(benchmark_rows)} problems with {len(tags)} tags to {args.output_dir}"

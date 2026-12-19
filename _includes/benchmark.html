@@ -23,10 +23,17 @@
     </div>
   {% endif %}
 
-  {% if benchmark.motivation and benchmark.motivation != "" %}
+  {% if benchmark.notes and benchmark.notes != "" %}
     <div class="benchmark-meta benchmark-meta--top">
-      <span class="benchmark-meta__label">Motivation</span>
-      <div>{{ benchmark.motivation | markdownify }}</div>
+      <span class="benchmark-meta__label">Notes</span>
+      <div>{{ benchmark.notes | markdownify }}</div>
+    </div>
+  {% endif %}
+
+  {% if benchmark.correctness and benchmark.correctness != "" %}
+    <div class="benchmark-meta benchmark-meta--top">
+      <span class="benchmark-meta__label">Correctness</span>
+      <div>{{ benchmark.correctness | markdownify }}</div>
     </div>
   {% endif %}
 
@@ -36,6 +43,13 @@
       <ol class="benchmark-references">
         {% for reference in benchmark.references %}<li>{{ reference }}</li>{% endfor %}
       </ol>
+    </div>
+  {% endif %}
+
+  {% if benchmark.ai_disclosure and benchmark.ai_disclosure != "" %}
+    <div class="benchmark-meta benchmark-meta--top">
+      <span class="benchmark-meta__label">AI use</span>
+      <div>{{ benchmark.ai_disclosure | markdownify }}</div>
     </div>
   {% endif %}
 
@@ -69,10 +83,17 @@
               </div>
             {% endif %}
 
-            {% if generator.motivation and generator.motivation != "" %}
+            {% if generator.notes and generator.notes != "" %}
               <div class="benchmark-meta benchmark-meta--top">
-                <span class="benchmark-meta__label">Motivation</span>
-                <div>{{ generator.motivation | markdownify }}</div>
+                <span class="benchmark-meta__label">Notes</span>
+                <div>{{ generator.notes | markdownify }}</div>
+              </div>
+            {% endif %}
+
+            {% if generator.license %}
+              <div class="benchmark-meta benchmark-meta--top">
+                <span class="benchmark-meta__label">Data license</span>
+                <div><code>{{ generator.license.spdx | escape }}</code>{% if generator.license.ref and generator.license.ref != "" %}, from {{ generator.license.ref | escape }}{% endif %}</div>
               </div>
             {% endif %}
 
@@ -82,6 +103,13 @@
                 <ol class="benchmark-references">
                   {% for reference in generator.references %}<li>{{ reference }}</li>{% endfor %}
                 </ol>
+              </div>
+            {% endif %}
+
+            {% if generator.ai_disclosure and generator.ai_disclosure != "" %}
+              <div class="benchmark-meta benchmark-meta--top">
+                <span class="benchmark-meta__label">AI use</span>
+                <div>{{ generator.ai_disclosure | markdownify }}</div>
               </div>
             {% endif %}
           </div>

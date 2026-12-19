@@ -13,10 +13,14 @@ npm run data
 npm run dev
 ```
 
-`npm run data` finds the highest numbered `competition/run_*/results.json` present
-on the suite repository's `main` branch. It fetches that result and its referenced
-tag metadata at the same commit, then generates the two CSVs below in `docs/data/`.
-Observable reads those files. Run `npm run data` again to refresh the snapshot.
+`npm run data` takes the highest numbered run that `history.json` lists on the
+suite repository's `main` branch, and downloads its `results.json` from the
+suite's S3 bucket, checking the SHA-256 that `history.json` records. The run's
+tags come from `metadata.json` at the suite commit that measured it (falling back
+to `main`'s if that commit is gone), and the CSVs below are written to
+`docs/data/`. Observable reads those files. Run `npm run data` again to refresh
+the snapshot. The latest `results.json` is several gigabytes, and the build holds
+it in memory (about 12 GB at peak).
 
 To use previously downloaded inputs:
 
@@ -57,7 +61,11 @@ bundle exec jekyll build
 ```
 
 `npm run build` automatically fetches the latest competition run, generates both
-CSVs, and updates `_data/metadata.json` before building Observable. No separate
+CSVs, and writes `main`'s `metadata.json` to `_data/metadata.json` before building
+Observable. The benchmarks page lists from that file, so it tracks `main` rather
+than the run. Its text fields are written in LaTeX for the paper; the build
+drops citations, converts prose markup to plain characters, and keeps inline
+`$math$`, which MathJax typesets on the page. No separate
 `npm run data` step is needed for a site build. Observable writes to
 `assets/leaderboard/`, which Jekyll copies to the site.
 The GitHub Actions workflow uses the same build command before building Jekyll.
